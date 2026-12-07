@@ -206,8 +206,10 @@ async function storeTournamentSheet(
             sheet.matchDate,
             sheet.opponentSchool || '',
             sheet.opponentSchoolId || null,
-            // Home and away mean nothing for one bout at a tournament.
-            null,
+            // Home and away mean nothing for one bout at a tournament, but the
+            // column is NOT NULL: an empty string, never NULL, or MySQL refuses
+            // the whole sheet.
+            '',
             null,
             storedTournamentBouts(sheet),
             // Team score. A single bout has none.
