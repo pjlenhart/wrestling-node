@@ -27,18 +27,28 @@ export interface TournamentCommitResult {
     method: string | null;
 }
 
+/** The code a client sees when a bout looks like one already on record. */
+export const ALREADY_RECORDED = 'already_recorded';
+
 /**
  * Refuse a bout that is already on the wrestler's record.
  *
  * Tournament bouts have no team match of their own to key on, so who, when and
  * against whom is the closest thing to an identity they have. That catches a
  * bout entered once here and once through the admin.
+ *
+ * It is not a true identity, though: two wrestlers who both lose can meet
+ * again the same day for 3rd or 5th place. Only the scorer knows which it is,
+ * so the refusal names the bouts already there, and a bout the scorer has
+ * confirmed as a rematch goes through.
  */
 async function assertBoutNotRecorded(
     conn: PoolConnection,
     wrestlerId: number,
     sheet: TournamentSheet,
 ): Promise<void> {
+    if (sheet.bout.rematch) return;
+
     const [rows] = await conn.query<RowDataPacket[]>(
         `SELECT match_id FROM wrestling_match
          WHERE team_match_id = ? AND wrestler_id = ? AND match_date = ?
@@ -46,10 +56,14 @@ async function assertBoutNotRecorded(
         [INDIVIDUAL_TEAM_MATCH_ID, wrestlerId, sheet.matchDate, sheet.bout.opponent],
     );
     if (rows.length) {
+        const matchIds = rows.map((row) => Number(row.match_id));
         throw new IngestError(
             `${sheet.bout.wrestler} against ${sheet.bout.opponent} on ${sheet.matchDate} is already ` +
-                `recorded (match ${rows[0].match_id}). Delete it first if you meant to replace it.`,
+                `recorded (match ${matchIds.join(', ')}). If they wrestled again for a place, ` +
+                `record it as a rematch; if not, delete one of them.`,
             409,
+            ALREADY_RECORDED,
+            { matchIds },
         );
     }
 }

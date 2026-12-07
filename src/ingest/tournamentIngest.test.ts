@@ -11,7 +11,7 @@
 import assert from 'assert';
 import { asyncTest, describe, finish } from '../scoring/harness';
 import { deriveTournamentBout, TournamentSheet } from '../scoring/tournamentBout';
-import { commitTournamentBout } from './tournamentIngest';
+import { ALREADY_RECORDED, commitTournamentBout } from './tournamentIngest';
 import { IngestError } from './ingest';
 
 interface Statement {
@@ -155,8 +155,25 @@ async function main(): Promise<void> {
 
         await assert.rejects(
             () => commit(s, [ROSTER, SCHOOL, duplicate]),
-            (err: unknown) => err instanceof IngestError && err.status === 409 && /4410/.test(err.message),
+            (err: unknown) =>
+                err instanceof IngestError &&
+                err.status === 409 &&
+                err.code === ALREADY_RECORDED &&
+                /4410/.test(err.message) &&
+                JSON.stringify(err.details) === JSON.stringify({ matchIds: [4410] }),
         );
+    });
+
+    await asyncTest('a confirmed rematch against the same opponent that day is recorded', async () => {
+        const earlier = { match: /FROM wrestling_match/, rows: [{ match_id: 4410 }] };
+        const s = sheet({ rematch: true, events: [{ side: 'ours', period: '1', token: 'T3' }] });
+
+        const { conn, result } = await commit(s, [ROSTER, SCHOOL, earlier]);
+
+        assert.strictEqual(result.recorded, true);
+        assert.ok(!conn.statements.some((st) => /SELECT match_id FROM wrestling_match/.test(st.sql)));
+        assert.ok(conn.statements.some((st) => /INSERT INTO wrestling_match/.test(st.sql)));
+        assert.ok(conn.statements.some((st) => /INSERT INTO wrestling_postseason/.test(st.sql)));
     });
 
     await asyncTest('a wrestler missing from the roster is refused, not invented', async () => {
