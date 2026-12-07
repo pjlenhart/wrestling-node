@@ -19,7 +19,7 @@ import { PoolConnection } from 'mysql2/promise';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { pool, withTransaction } from '../database/pool';
 import { LiveSheet, deriveLiveSheet } from '../scoring/liveBout';
-import { commitDual, IngestError } from '../ingest/ingest';
+import { commitDual, IngestError, ingestErrorFields } from '../ingest/ingest';
 import {
     INDIVIDUAL_TEAM_MATCH_ID,
     TournamentBout,
@@ -388,6 +388,7 @@ liveScoresheetRouter.post('/', requireStaff, async (req: Request, res: Response)
         const status = err instanceof IngestError ? err.status : 500;
         res.status(status).json({
             error: (err as Error).message,
+            ...ingestErrorFields(err),
             // The sheet is safe even though nothing was recorded.
             scoresheetId,
             status: STATUS_SUBMITTED,
@@ -441,6 +442,7 @@ liveScoresheetRouter.post('/tournament', requireStaff, async (req: Request, res:
         const status = err instanceof IngestError ? err.status : 500;
         res.status(status).json({
             error: (err as Error).message,
+            ...ingestErrorFields(err),
             // The sheet is safe even though nothing was recorded.
             scoresheetId,
             status: STATUS_SUBMITTED,
@@ -449,7 +451,13 @@ liveScoresheetRouter.post('/tournament', requireStaff, async (req: Request, res:
     }
 });
 
-/** Retry the match-table write for a sheet that was stored but not committed. */
+/**
+ * Retry the match-table write for a sheet that was stored but not committed.
+ *
+ * `{ rematch: true }` lets a tournament bout through when its wrestler already
+ * has a bout against the same opponent that day: the scorer has said it is a
+ * second bout -- for 3rd or 5th place -- and not the same one twice.
+ */
 liveScoresheetRouter.post('/:id/commit', requireStaff, async (req: Request, res: Response) => {
     try {
         const [rows] = await pool.query<RowDataPacket[]>(
@@ -468,7 +476,11 @@ liveScoresheetRouter.post('/:id/commit', requireStaff, async (req: Request, res:
         // A tournament sheet must never reach the dual path: it would be
         // written as a team match of its own.
         if (isTournamentRow(rows[0])) {
-            const sheet = rowToTournamentSheet(rows[0]);
+            const stored = rowToTournamentSheet(rows[0]);
+            // Confirming a rematch is a retry of this commit. The flag is kept
+            // on the stored bout, so the sheet says why it was let through.
+            const sheet: TournamentSheet =
+                req.body?.rematch === true ? { ...stored, bout: { ...stored.bout, rematch: true } } : stored;
             const derived = deriveTournamentBout(sheet);
             const result = await withTransaction((conn) =>
                 commitStoredTournament(conn, Number(req.params.id), sheet, derived),
@@ -494,7 +506,7 @@ liveScoresheetRouter.post('/:id/commit', requireStaff, async (req: Request, res:
         res.json({ scoresheetId: Number(req.params.id), status: STATUS_COMMITTED, ...result });
     } catch (err) {
         const status = err instanceof IngestError ? err.status : 500;
-        res.status(status).json({ error: (err as Error).message });
+        res.status(status).json({ error: (err as Error).message, ...ingestErrorFields(err) });
     }
 });
 

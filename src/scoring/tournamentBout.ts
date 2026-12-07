@@ -71,6 +71,11 @@ export interface TournamentBout extends LiveBout {
     fallTime?: string | null;
     /** Set once the bout is in the match tables. */
     matchId?: number | null;
+    /**
+     * The scorer confirmed this is a second bout against the same opponent on
+     * the same day -- a 3rd- or 5th-place rematch -- not the same bout twice.
+     */
+    rematch?: boolean;
 }
 
 export interface TournamentSheet {

@@ -18,11 +18,28 @@ import { LiveDualResult, LiveSheet } from '../scoring/liveBout';
 
 export class IngestError extends Error {
     readonly status: number;
+    /** A short tag a client can act on, when the message alone is not enough. */
+    readonly code: string | null;
+    /** Whatever the client needs to act on the code. */
+    readonly details: Record<string, unknown> | null;
 
-    constructor(message: string, status = 422) {
+    constructor(
+        message: string,
+        status = 422,
+        code: string | null = null,
+        details: Record<string, unknown> | null = null,
+    ) {
         super(message);
         this.status = status;
+        this.code = code;
+        this.details = details;
     }
+}
+
+/** The fields an IngestError adds to an error response, when it has them. */
+export function ingestErrorFields(err: unknown): Record<string, unknown> {
+    if (!(err instanceof IngestError) || !err.code) return {};
+    return { code: err.code, ...(err.details ? { details: err.details } : {}) };
 }
 
 export interface CommitResult {
