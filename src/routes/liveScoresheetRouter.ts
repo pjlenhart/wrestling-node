@@ -29,6 +29,7 @@ import {
 } from '../scoring/tournamentBout';
 import { commitTournamentBout } from '../ingest/tournamentIngest';
 import requireStaff from '../middleware/requireStaff';
+import { divisionOf, dualKindProblems, levelOf } from '../scoring/dualKind';
 
 const express = require('express');
 
@@ -60,6 +61,7 @@ function validate(body: any): string[] {
             }
         }
     }
+    problems.push(...dualKindProblems(body));
 
     return problems;
 }
@@ -99,8 +101,8 @@ async function storeSheet(
         `INSERT INTO wrestling_livescoresheet (
             match_date, opponent_school, school_id, venue, starting_weight, bouts,
             our_score, opponent_score, official_our_score, official_opponent_score,
-            status, report, notes, submitted_by, submitted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+            status, report, notes, submitted_by, submitted_at, division, level
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, ?)`,
         [
             sheet.matchDate,
             sheet.opponentSchool,
@@ -116,12 +118,25 @@ async function storeSheet(
             report,
             '',
             submittedBy,
+            divisionOf(sheet.division, sheet.bouts),
+            levelOf(sheet.level),
         ],
     );
     return result.insertId;
 }
 
+/**
+ * A stored dual's division and level.
+ *
+ * Sheets stored before these columns existed have NULL in both, so the
+ * division comes from the weights and the level is varsity.
+ */
+function dualKindOf(row: RowDataPacket, bouts: { weight: number }[]) {
+    return { division: divisionOf(row.division, bouts), level: levelOf(row.level) };
+}
+
 function rowToSheet(row: RowDataPacket): LiveSheet {
+    const bouts = typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts;
     return {
         matchDate:
             row.match_date instanceof Date
@@ -131,9 +146,10 @@ function rowToSheet(row: RowDataPacket): LiveSheet {
         opponentSchoolId: row.school_id,
         venue: row.venue,
         startingWeight: row.starting_weight,
-        bouts: typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts,
+        bouts,
         officialOurScore: row.official_our_score,
         officialOpponentScore: row.official_opponent_score,
+        ...dualKindOf(row, bouts || []),
     };
 }
 
@@ -275,16 +291,20 @@ liveScoresheetRouter.get('/', async (_req: Request, res: Response) => {
         const [rows] = await pool.query<RowDataPacket[]>(
             `SELECT scoresheet_id, match_date, opponent_school, venue, our_score, opponent_score,
                     official_our_score, official_opponent_score, status, submitted_by, submitted_at,
-                    committed_at, team_match_id, bouts
+                    committed_at, team_match_id, bouts, division, level
              FROM wrestling_livescoresheet
              ORDER BY match_date DESC, scoresheet_id DESC`,
         );
 
-        // The bouts are only read to describe a tournament sheet's one bout;
-        // a dual's fourteen stay out of the list.
+        // The bouts are only read to describe a tournament sheet's one bout,
+        // or the division of an older dual that has none stored; a dual's
+        // fourteen stay out of the list.
         res.json(
             rows.map(({ bouts, ...row }) => {
-                if (!isTournamentRow(row as RowDataPacket)) return { ...row, kind: 'dual' };
+                if (!isTournamentRow(row as RowDataPacket)) {
+                    const dualBouts = typeof bouts === 'string' ? JSON.parse(bouts) : bouts;
+                    return { ...row, kind: 'dual', ...dualKindOf(row as RowDataPacket, dualBouts || []) };
+                }
 
                 const sheet = rowToTournamentSheet({ ...row, bouts } as RowDataPacket);
                 const derived = deriveTournamentBout(sheet);
@@ -323,10 +343,13 @@ liveScoresheetRouter.get('/:id', async (req: Request, res: Response) => {
         }
 
         const row = rows[0];
+        const bouts = typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts;
+        const kind = isTournamentRow(row) ? 'tournament' : 'dual';
         res.json({
             ...row,
-            kind: isTournamentRow(row) ? 'tournament' : 'dual',
-            bouts: typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts,
+            kind,
+            bouts,
+            ...(kind === 'dual' ? dualKindOf(row, bouts || []) : {}),
         });
     } catch (err) {
         res.status(500).json({ error: (err as Error).message });
@@ -348,7 +371,11 @@ liveScoresheetRouter.post('/', requireStaff, async (req: Request, res: Response)
         return;
     }
 
-    const sheet: LiveSheet = req.body;
+    const sheet: LiveSheet = {
+        ...req.body,
+        division: divisionOf(req.body.division, req.body.bouts),
+        level: levelOf(req.body.level),
+    };
     const submittedBy = String((req as any).user?.username || req.body.submittedBy || '');
 
     let derived;
