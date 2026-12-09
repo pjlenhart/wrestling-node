@@ -29,6 +29,7 @@ import {
 } from '../scoring/tournamentBout';
 import { commitTournamentBout } from '../ingest/tournamentIngest';
 import requireStaff from '../middleware/requireStaff';
+import { dualKindProblems, dualOpponentName } from '../scoring/dualKind';
 
 const express = require('express');
 
@@ -60,6 +61,7 @@ function validate(body: any): string[] {
             }
         }
     }
+    problems.push(...dualKindProblems(body));
 
     return problems;
 }
@@ -121,17 +123,25 @@ async function storeSheet(
     return result.insertId;
 }
 
+/**
+ * A stored dual, read back for a retried commit.
+ *
+ * Sheets stored before duals were tagged have the bare school name, so the tag
+ * is worked out again: a girls' sheet shows by its weights. A stored JV sheet
+ * already carries its tag, which is the only place that is kept.
+ */
 function rowToSheet(row: RowDataPacket): LiveSheet {
+    const bouts = typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts;
     return {
         matchDate:
             row.match_date instanceof Date
                 ? row.match_date.toISOString().slice(0, 10)
                 : String(row.match_date),
-        opponentSchool: row.opponent_school,
+        opponentSchool: dualOpponentName(row.opponent_school, bouts || []),
         opponentSchoolId: row.school_id,
         venue: row.venue,
         startingWeight: row.starting_weight,
-        bouts: typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts,
+        bouts,
         officialOurScore: row.official_our_score,
         officialOpponentScore: row.official_opponent_score,
     };
@@ -348,7 +358,17 @@ liveScoresheetRouter.post('/', requireStaff, async (req: Request, res: Response)
         return;
     }
 
-    const sheet: LiveSheet = req.body;
+    // The opponent is stored and recorded under the dual's tagged name, e.g.
+    // 'Carver (Girls)', so the sheet and its team match read the same.
+    const sheet: LiveSheet = {
+        ...req.body,
+        opponentSchool: dualOpponentName(
+            String(req.body.opponentSchool).trim(),
+            req.body.bouts,
+            req.body.division,
+            req.body.level,
+        ),
+    };
     const submittedBy = String((req as any).user?.username || req.body.submittedBy || '');
 
     let derived;
@@ -496,9 +516,15 @@ liveScoresheetRouter.post('/:id/commit', requireStaff, async (req: Request, res:
             const committed = await commitDual(conn, sheet, derived);
             await conn.query(
                 `UPDATE wrestling_livescoresheet
-                 SET status = ?, team_match_id = ?, committed_at = NOW(), report = ?
+                 SET status = ?, team_match_id = ?, committed_at = NOW(), report = ?, opponent_school = ?
                  WHERE scoresheet_id = ?`,
-                [STATUS_COMMITTED, committed.teamMatchId, buildReport(derived, sheet), req.params.id],
+                [
+                    STATUS_COMMITTED,
+                    committed.teamMatchId,
+                    buildReport(derived, sheet),
+                    sheet.opponentSchool,
+                    req.params.id,
+                ],
             );
             return committed;
         });

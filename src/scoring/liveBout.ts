@@ -48,6 +48,9 @@ export interface LiveSheet {
     bouts: LiveBout[];
     officialOurScore?: number | null;
     officialOpponentScore?: number | null;
+    /** 'boys' or 'girls', and 'varsity' or 'jv'. See dualKind.ts. */
+    division?: string;
+    level?: string;
 }
 
 /** Fold the event list into the period cells the engine reads. */

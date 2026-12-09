@@ -15,6 +15,7 @@ import { PoolConnection } from 'mysql2/promise';
 import { ResultSetHeader, RowDataPacket } from 'mysql2';
 import { DerivedBout, totalPoints } from '../scoring/scoring';
 import { LiveDualResult, LiveSheet } from '../scoring/liveBout';
+import { untag } from '../scoring/dualKind';
 
 export class IngestError extends Error {
     readonly status: number;
@@ -131,6 +132,10 @@ export async function resolveWrestler(
  * Team matches are keyed in practice by who and when, so a second submission of
  * the same dual would silently double every wrestler's record. Better to stop
  * and let a human decide than to write it twice.
+ *
+ * 'Who' is the name with its tag: a girls' or JV dual is recorded as
+ * 'Carver (Girls)' or 'Carver (JV)', so it is not the boys' varsity dual
+ * against 'Carver' the same day. See dualKind.ts.
  */
 async function assertNotAlreadyRecorded(conn: PoolConnection, sheet: LiveSheet): Promise<void> {
     const [rows] = await conn.query<RowDataPacket[]>(
@@ -265,7 +270,8 @@ export async function commitDual(
 
     await assertNotAlreadyRecorded(conn, sheet);
 
-    const schoolId = await resolveSchool(conn, sheet);
+    // The school is plain 'Carver'; the tag belongs to the dual.
+    const schoolId = await resolveSchool(conn, { ...sheet, opponentSchool: untag(sheet.opponentSchool).school });
     const teamMatchId = await insertTeamMatch(conn, sheet, derived);
 
     const matchIds: number[] = [];
