@@ -15,7 +15,7 @@ import { PoolConnection } from 'mysql2/promise';
 import { ResultSetHeader, RowDataPacket } from 'mysql2';
 import { DerivedBout, totalPoints } from '../scoring/scoring';
 import { LiveDualResult, LiveSheet } from '../scoring/liveBout';
-import { divisionOf, dualName, levelOf } from '../scoring/dualKind';
+import { untag } from '../scoring/dualKind';
 
 export class IngestError extends Error {
     readonly status: number;
@@ -129,25 +129,23 @@ export async function resolveWrestler(
 /**
  * Refuse a dual that is already recorded.
  *
- * Team matches are keyed in practice by who, when, and which dual: a boys' and
- * a girls' dual against the same school on the same day are two duals, and so
- * are varsity and JV. A second submission of the same one would silently
- * double every wrestler's record. Better to stop and let a human decide than
- * to write it twice.
+ * Team matches are keyed in practice by who and when, so a second submission of
+ * the same dual would silently double every wrestler's record. Better to stop
+ * and let a human decide than to write it twice.
+ *
+ * 'Who' is the name with its tag: a girls' or JV dual is recorded as
+ * 'Carver (Girls)' or 'Carver (JV)', so it is not the boys' varsity dual
+ * against 'Carver' the same day. See dualKind.ts.
  */
 async function assertNotAlreadyRecorded(conn: PoolConnection, sheet: LiveSheet): Promise<void> {
-    const division = divisionOf(sheet.division, sheet.bouts);
-    const level = levelOf(sheet.level);
     const [rows] = await conn.query<RowDataPacket[]>(
-        `SELECT team_match_id FROM wrestling_teammatch
-         WHERE LOWER(opponent_school) = LOWER(?) AND match_date = ? AND division = ? AND level = ?`,
-        [sheet.opponentSchool, sheet.matchDate, division, level],
+        'SELECT team_match_id FROM wrestling_teammatch WHERE LOWER(opponent_school) = LOWER(?) AND match_date = ?',
+        [sheet.opponentSchool, sheet.matchDate],
     );
     if (rows.length) {
         throw new IngestError(
-            `the dual against ${dualName(sheet.opponentSchool, division, level)} on ${sheet.matchDate} ` +
-                `is already recorded (team match ${rows[0].team_match_id}). ` +
-                'Delete it first if you meant to replace it.',
+            `a dual against ${sheet.opponentSchool} on ${sheet.matchDate} is already recorded ` +
+                `(team match ${rows[0].team_match_id}). Delete it first if you meant to replace it.`,
             409,
         );
     }
@@ -160,16 +158,14 @@ async function insertTeamMatch(
 ): Promise<number> {
     const [result] = await conn.query<ResultSetHeader>(
         `INSERT INTO wrestling_teammatch
-            (opponent_school, match_date, team_score, opponent_score, team_result, division, level)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            (opponent_school, match_date, team_score, opponent_score, team_result)
+         VALUES (?, ?, ?, ?, ?)`,
         [
             sheet.opponentSchool,
             sheet.matchDate,
             derived.ourScore,
             derived.opponentScore,
             derived.ourScore >= derived.opponentScore ? 'Win' : 'Loss',
-            divisionOf(sheet.division, sheet.bouts),
-            levelOf(sheet.level),
         ],
     );
     return result.insertId;
@@ -274,7 +270,8 @@ export async function commitDual(
 
     await assertNotAlreadyRecorded(conn, sheet);
 
-    const schoolId = await resolveSchool(conn, sheet);
+    // The school is plain 'Carver'; the tag belongs to the dual.
+    const schoolId = await resolveSchool(conn, { ...sheet, opponentSchool: untag(sheet.opponentSchool).school });
     const teamMatchId = await insertTeamMatch(conn, sheet, derived);
 
     const matchIds: number[] = [];

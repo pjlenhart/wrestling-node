@@ -48,9 +48,8 @@ export interface LiveSheet {
     bouts: LiveBout[];
     officialOurScore?: number | null;
     officialOpponentScore?: number | null;
-    /** 'Boys' or 'Girls'. See dualKind.ts. */
+    /** 'boys' or 'girls', and 'varsity' or 'jv'. See dualKind.ts. */
     division?: string;
-    /** 'Varsity' or 'JV'. */
     level?: string;
 }
 
