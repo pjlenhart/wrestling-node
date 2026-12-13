@@ -8,7 +8,7 @@
 
 import assert from 'assert';
 import { asyncTest, describe, finish, test } from '../scoring/harness';
-import { BOUT_FINAL, deriveLiveSheet, LiveSheet, SIDE_THEIRS } from '../scoring/liveBout';
+import { applyTiebreak, BOUT_FINAL, deriveLiveSheet, LiveSheet, SIDE_OURS, SIDE_THEIRS } from '../scoring/liveBout';
 import { dualKindProblems, dualOpponentName, untag } from '../scoring/dualKind';
 import { commitDual, IngestError } from './ingest';
 
@@ -105,6 +105,44 @@ async function main(): Promise<void> {
             () => commitDual(fakeConnection([ROSTER, RECORDED]) as any, s, deriveLiveSheet(s)),
             (err: unknown) => err instanceof IngestError && err.status === 409,
         );
+    });
+
+    describe('a dual tied on bouts');
+
+    // One forfeit each way: 6-6 on bouts.
+    const tied = (tiebreakWinner?: string): LiveSheet => ({
+        ...sheet('Dundalk (Girls)', 100),
+        bouts: [
+            { weight: 100, wrestlerId: 7, wrestler: 'J. Smith', forfeit: SIDE_THEIRS, status: BOUT_FINAL },
+            { weight: 105, wrestlerId: 7, wrestler: 'J. Smith', forfeit: SIDE_OURS, status: BOUT_FINAL },
+        ],
+        tiebreakWinner,
+    });
+
+    test('the tiebreaker winner gets one team point', () => {
+        const lost = deriveLiveSheet(tied('theirs'));
+        assert.deepStrictEqual([lost.boutsOurScore, lost.boutsOpponentScore], [6, 6]);
+        assert.deepStrictEqual([lost.ourScore, lost.opponentScore, lost.tiebreakWinner], [6, 7, 'theirs']);
+        const won = deriveLiveSheet(tied('ours'));
+        assert.deepStrictEqual([won.ourScore, won.opponentScore], [7, 6]);
+    });
+
+    test('no tiebreaker named leaves the tie for the router to refuse', () => {
+        const open = deriveLiveSheet(tied());
+        assert.deepStrictEqual([open.ourScore, open.opponentScore, open.tiebreakWinner], [6, 6, null]);
+    });
+
+    test('a dual that is not tied gets no tiebreaker point', () => {
+        assert.deepStrictEqual(applyTiebreak(36, 30, 'theirs'), { ourScore: 36, opponentScore: 30, tiebreakWinner: null });
+        assert.deepStrictEqual(applyTiebreak(30, 30, 'nobody'), { ourScore: 30, opponentScore: 30, tiebreakWinner: null });
+    });
+
+    await asyncTest('a dual lost on the tiebreaker is recorded as a one-point loss', async () => {
+        const s = tied('theirs');
+        const conn = fakeConnection([ROSTER]);
+        await commitDual(conn as any, s, deriveLiveSheet(s));
+        const insert = conn.statements.find((st) => /INSERT INTO wrestling_teammatch/.test(st.sql))!;
+        assert.deepStrictEqual(insert.params.slice(2), [6, 7, 'Loss']);
     });
 
     finish();
