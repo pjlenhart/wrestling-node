@@ -48,6 +48,11 @@ export interface LiveSheet {
     bouts: LiveBout[];
     officialOurScore?: number | null;
     officialOpponentScore?: number | null;
+    /**
+     * Who won the tiebreaker, when the bouts add up to a tie: 'ours' or
+     * 'theirs'. The winner gets one team point. See applyTiebreak.
+     */
+    tiebreakWinner?: string | null;
     /** 'boys' or 'girls', and 'varsity' or 'jv'. See dualKind.ts. */
     division?: string;
     level?: string;
@@ -126,6 +131,36 @@ export interface LiveDualResult extends DualResult {
     byWeight: Record<number, DerivedBout>;
     decidedCount: number;
     skipped: number;
+    /** Set when the bouts tied and the tiebreaker point was given. */
+    tiebreakWinner: string | null;
+    /** What the bouts alone add up to, before any tiebreaker point. */
+    boutsOurScore: number;
+    boutsOpponentScore: number;
+}
+
+export const TIEBREAK_WINNERS = [SIDE_OURS, SIDE_THEIRS];
+
+/**
+ * The tiebreaker point.
+ *
+ * A dual that ends level on bouts is settled by tiebreaking criteria, and the
+ * team that wins them is awarded one team point: a 30-30 dual lost on criteria
+ * is a 30-31 loss. That point comes from no bout, so the bouts can never show
+ * it. It is given only when the bouts really do tie.
+ */
+export function applyTiebreak(
+    ourScore: number,
+    opponentScore: number,
+    winner: string | null | undefined,
+): { ourScore: number; opponentScore: number; tiebreakWinner: string | null } {
+    if (ourScore !== opponentScore || !winner || !TIEBREAK_WINNERS.includes(winner)) {
+        return { ourScore, opponentScore, tiebreakWinner: null };
+    }
+    return {
+        ourScore: ourScore + (winner === SIDE_OURS ? 1 : 0),
+        opponentScore: opponentScore + (winner === SIDE_THEIRS ? 1 : 0),
+        tiebreakWinner: winner,
+    };
 }
 
 /**
@@ -153,6 +188,9 @@ export function deriveLiveSheet(sheet: LiveSheet): LiveDualResult {
 
     return {
         ...result,
+        ...applyTiebreak(result.ourScore, result.opponentScore, sheet.tiebreakWinner),
+        boutsOurScore: result.ourScore,
+        boutsOpponentScore: result.opponentScore,
         errors: [
             ...result.errors,
             ...incomplete.map((bout) => `${bout.weight}: ${boutReadiness(bout).reason}`),

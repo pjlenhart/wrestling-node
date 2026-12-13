@@ -18,7 +18,7 @@ import { Request, Response } from 'express';
 import { PoolConnection } from 'mysql2/promise';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { pool, withTransaction } from '../database/pool';
-import { LiveSheet, deriveLiveSheet } from '../scoring/liveBout';
+import { LiveSheet, TIEBREAK_WINNERS, deriveLiveSheet } from '../scoring/liveBout';
 import { commitDual, IngestError, ingestErrorFields } from '../ingest/ingest';
 import {
     INDIVIDUAL_TEAM_MATCH_ID,
@@ -62,8 +62,26 @@ function validate(body: any): string[] {
         }
     }
     problems.push(...dualKindProblems(body));
+    if (body.tiebreakWinner != null && !TIEBREAK_WINNERS.includes(body.tiebreakWinner)) {
+        problems.push(`tiebreakWinner must be one of ${TIEBREAK_WINNERS.join(', ')}`);
+    }
 
     return problems;
+}
+
+/**
+ * A dual whose bouts tie needs to say who won the tiebreaker: the winner's
+ * extra team point is part of the final score, and without it the dual would
+ * be recorded as a tie that never happened.
+ */
+function tiebreakProblems(derived: ReturnType<typeof deriveLiveSheet>): string[] {
+    const tied = derived.decidedCount > 0 && derived.boutsOurScore === derived.boutsOpponentScore;
+    return tied && !derived.tiebreakWinner
+        ? [
+              `the bouts add up to a ${derived.boutsOurScore}-${derived.boutsOpponentScore} tie; ` +
+                  'say who won the tiebreaker (tiebreakWinner: ours or theirs)',
+          ]
+        : [];
 }
 
 /** A human-readable account of what the engine made of the sheet. */
@@ -72,6 +90,13 @@ function buildReport(derived: ReturnType<typeof deriveLiveSheet>, sheet: LiveShe
         `Bouts scored: ${derived.decidedCount} (${derived.skipped} not counted)`,
         `Derived score: ${derived.ourScore}-${derived.opponentScore}`,
     ];
+    if (derived.tiebreakWinner) {
+        const winner = derived.tiebreakWinner === 'ours' ? 'us' : sheet.opponentSchool;
+        lines.push(
+            `Tiebreaker: bouts tied ${derived.boutsOurScore}-${derived.boutsOpponentScore}; ` +
+                `won by ${winner}, +1 team point`,
+        );
+    }
 
     if (sheet.officialOurScore !== null && sheet.officialOurScore !== undefined) {
         const official = `${sheet.officialOurScore}-${sheet.officialOpponentScore}`;
@@ -132,7 +157,7 @@ async function storeSheet(
  */
 function rowToSheet(row: RowDataPacket): LiveSheet {
     const bouts = typeof row.bouts === 'string' ? JSON.parse(row.bouts) : row.bouts;
-    return {
+    const sheet: LiveSheet = {
         matchDate:
             row.match_date instanceof Date
                 ? row.match_date.toISOString().slice(0, 10)
@@ -145,6 +170,13 @@ function rowToSheet(row: RowDataPacket): LiveSheet {
         officialOurScore: row.official_our_score,
         officialOpponentScore: row.official_opponent_score,
     };
+    // The tiebreaker has no column of its own: it shows as a stored score one
+    // point off the tie the bouts add up to.
+    const bare = deriveLiveSheet(sheet);
+    if (bare.ourScore === bare.opponentScore && row.our_score !== row.opponent_score) {
+        sheet.tiebreakWinner = row.our_score > row.opponent_score ? 'ours' : 'theirs';
+    }
+    return sheet;
 }
 
 /** The same checks as a dual, for a sheet that is one bout. */
@@ -376,6 +408,12 @@ liveScoresheetRouter.post('/', requireStaff, async (req: Request, res: Response)
         derived = deriveLiveSheet(sheet);
     } catch (err) {
         res.status(422).json({ error: (err as Error).message });
+        return;
+    }
+
+    const tiebreak = tiebreakProblems(derived);
+    if (tiebreak.length) {
+        res.status(400).json({ error: 'this scoresheet is not usable', problems: tiebreak });
         return;
     }
 
