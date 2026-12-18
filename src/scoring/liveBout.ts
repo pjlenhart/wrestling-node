@@ -27,6 +27,18 @@ export interface LiveEvent {
     at?: string;
 }
 
+/**
+ * Team points taken off a team for misconduct (unsportsmanlike conduct by a
+ * coach, say). It is kept on the bout it happened during or after, the way the
+ * official book marks it, and comes off that team's score, not the bout's.
+ */
+export interface TeamDeduction {
+    id?: string;
+    side: string;
+    points: number;
+    reason?: string;
+}
+
 export interface LiveBout {
     weight: number;
     wrestlerId?: number | null;
@@ -37,6 +49,7 @@ export interface LiveBout {
     forfeit?: string | null;
     winner?: string | null;
     method?: string | null;
+    deductions?: TeamDeduction[];
 }
 
 export interface LiveSheet {
@@ -131,11 +144,62 @@ export interface LiveDualResult extends DualResult {
     byWeight: Record<number, DerivedBout>;
     decidedCount: number;
     skipped: number;
-    /** Set when the bouts tied and the tiebreaker point was given. */
+    /** Set when the score tied and the tiebreaker point was given. */
     tiebreakWinner: string | null;
-    /** What the bouts alone add up to, before any tiebreaker point. */
+    /** What the bouts alone add up to, before deductions and any tiebreaker point. */
     boutsOurScore: number;
     boutsOpponentScore: number;
+    /** Every team point deduction on the sheet, with the weight it was marked at. */
+    deductions: (TeamDeduction & { weight: number })[];
+    ourDeducted: number;
+    opponentDeducted: number;
+    /** The bouts less the deductions: the score a tiebreaker is decided on. */
+    netOurScore: number;
+    netOpponentScore: number;
+}
+
+export const DEDUCTION_SIDES = [SIDE_OURS, SIDE_THEIRS];
+/** No deduction is anywhere near this; a bigger number is a typo. */
+export const MAX_DEDUCTION = 10;
+
+/** Problems with the deductions on one bout, for the router to refuse. */
+export function deductionProblems(bout: LiveBout): string[] {
+    if (bout.deductions === undefined || bout.deductions === null) return [];
+    if (!Array.isArray(bout.deductions)) return [`${bout.weight}: deductions must be a list`];
+
+    const problems: string[] = [];
+    for (const deduction of bout.deductions) {
+        if (!deduction || !DEDUCTION_SIDES.includes(deduction.side)) {
+            problems.push(`${bout.weight}: a team point deduction must be against ours or theirs`);
+        } else if (
+            !Number.isInteger(deduction.points) ||
+            deduction.points < 1 ||
+            deduction.points > MAX_DEDUCTION
+        ) {
+            problems.push(`${bout.weight}: a team point deduction must be 1 to ${MAX_DEDUCTION} points`);
+        }
+    }
+    return problems;
+}
+
+/**
+ * Every deduction on the sheet, in bout order.
+ *
+ * A deduction counts whatever became of its bout: a coach penalised during a
+ * bout that was then forfeited still cost the team the point.
+ */
+export function teamDeductions(bouts: LiveBout[]): (TeamDeduction & { weight: number })[] {
+    const all: (TeamDeduction & { weight: number })[] = [];
+    for (const bout of bouts || []) {
+        if (!Array.isArray(bout.deductions)) continue;
+        for (const deduction of bout.deductions) {
+            if (!deduction || !DEDUCTION_SIDES.includes(deduction.side)) continue;
+            const points = Number(deduction.points);
+            if (!Number.isInteger(points) || points < 1) continue;
+            all.push({ ...deduction, points, weight: bout.weight });
+        }
+    }
+    return all;
 }
 
 export const TIEBREAK_WINNERS = [SIDE_OURS, SIDE_THEIRS];
@@ -146,7 +210,7 @@ export const TIEBREAK_WINNERS = [SIDE_OURS, SIDE_THEIRS];
  * A dual that ends level on bouts is settled by tiebreaking criteria, and the
  * team that wins them is awarded one team point: a 30-30 dual lost on criteria
  * is a 30-31 loss. That point comes from no bout, so the bouts can never show
- * it. It is given only when the bouts really do tie.
+ * it. It is given only when the score really does tie, after any deductions.
  */
 export function applyTiebreak(
     ourScore: number,
@@ -169,6 +233,9 @@ export function applyTiebreak(
  * Only decided bouts are handed to the engine -- a bout nobody wrestled has two
  * blank lines, which the engine rightly refuses. A decided bout missing a name
  * is held back and reported rather than scored.
+ *
+ * The team score is the bouts, less each team's deductions, plus the
+ * tiebreaker point when that leaves it level. A team score can go below zero.
  */
 export function deriveLiveSheet(sheet: LiveSheet): LiveDualResult {
     const bouts = sheet.bouts || [];
@@ -186,11 +253,24 @@ export function deriveLiveSheet(sheet: LiveSheet): LiveDualResult {
     const byWeight: Record<number, DerivedBout> = {};
     for (const bout of result.bouts) byWeight[bout.weight] = bout;
 
+    const deductions = teamDeductions(bouts);
+    const deducted = (side: string) =>
+        deductions.filter((d) => d.side === side).reduce((sum, d) => sum + d.points, 0);
+    const ourDeducted = deducted(SIDE_OURS);
+    const opponentDeducted = deducted(SIDE_THEIRS);
+    const netOurScore = result.ourScore - ourDeducted;
+    const netOpponentScore = result.opponentScore - opponentDeducted;
+
     return {
         ...result,
-        ...applyTiebreak(result.ourScore, result.opponentScore, sheet.tiebreakWinner),
+        ...applyTiebreak(netOurScore, netOpponentScore, sheet.tiebreakWinner),
         boutsOurScore: result.ourScore,
         boutsOpponentScore: result.opponentScore,
+        deductions,
+        ourDeducted,
+        opponentDeducted,
+        netOurScore,
+        netOpponentScore,
         errors: [
             ...result.errors,
             ...incomplete.map((bout) => `${bout.weight}: ${boutReadiness(bout).reason}`),
