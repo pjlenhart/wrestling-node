@@ -17,7 +17,7 @@ import {
     TournamentResult,
     TournamentSheet,
 } from '../scoring/tournamentBout';
-import { IngestError, resolveSchool, resolveWrestler } from './ingest';
+import { IngestError, deleteMatch, resolveSchool, resolveWrestler } from './ingest';
 
 export interface TournamentCommitResult {
     /** Null when nothing was written, which is what a bout we forfeited writes. */
@@ -46,14 +46,15 @@ async function assertBoutNotRecorded(
     conn: PoolConnection,
     wrestlerId: number,
     sheet: TournamentSheet,
+    exceptMatchId: number | null = null,
 ): Promise<void> {
     if (sheet.bout.rematch) return;
 
     const [rows] = await conn.query<RowDataPacket[]>(
         `SELECT match_id FROM wrestling_match
          WHERE team_match_id = ? AND wrestler_id = ? AND match_date = ?
-           AND LOWER(opponent_name) = LOWER(?)`,
-        [INDIVIDUAL_TEAM_MATCH_ID, wrestlerId, sheet.matchDate, sheet.bout.opponent],
+           AND LOWER(opponent_name) = LOWER(?) AND match_id <> ?`,
+        [INDIVIDUAL_TEAM_MATCH_ID, wrestlerId, sheet.matchDate, sheet.bout.opponent, exceptMatchId ?? 0],
     );
     if (rows.length) {
         const matchIds = rows.map((row) => Number(row.match_id));
@@ -103,6 +104,86 @@ function breakdownColumns(derived: TournamentResult): [string, number | null][] 
     ];
 }
 
+/** The bout's `wrestling_match` columns, apart from its ids. */
+function matchColumns(
+    sheet: TournamentSheet,
+    derived: TournamentResult,
+    schoolId: number | null,
+    wrestlerId: number,
+): [string, unknown][] {
+    return [
+        ['opponent_name', sheet.bout.opponent || ''],
+        ['match_date', sheet.matchDate],
+        ['match_result', derived.result],
+        ['school_id', schoolId],
+        ['wrestler_id', wrestlerId],
+        ['weight_class', sheet.bout.weight],
+    ];
+}
+
+/** The bout's `wrestling_postseason` columns, apart from its match id. */
+function postseasonColumns(sheet: TournamentSheet, derived: TournamentResult): [string, unknown][] {
+    // The columns will not take a NULL, so a bout with no score -- a forfeit,
+    // or a pin entered from the bracket without one -- is stored as 0-0.
+    return [
+        ['tournament', sheet.tournament],
+        ['match_time', derived.matchTime],
+        ['points_for', derived.pointsFor ?? 0],
+        ['points_against', derived.pointsAgainst ?? 0],
+        ['method_of_result', derived.method],
+        ['period', derived.period],
+        ...breakdownColumns(derived),
+    ];
+}
+
+async function insertPostseason(conn: PoolConnection, matchId: number, columns: [string, unknown][]) {
+    const all: [string, unknown][] = [['match_id', matchId], ...columns];
+    await conn.query(
+        `INSERT INTO wrestling_postseason (${all.map(([c]) => c).join(', ')})
+         VALUES (${all.map(() => '?').join(', ')})`,
+        all.map(([, v]) => v),
+    );
+}
+
+/** The checks both recording and re-recording make: the wrestler, duplicates, the school. */
+async function resolveForRecord(
+    conn: PoolConnection,
+    sheet: TournamentSheet,
+    exceptMatchId: number | null,
+): Promise<{ wrestlerId: number; schoolId: number | null }> {
+    const bout = sheet.bout;
+    const wrestlerId = await resolveWrestler(conn, {
+        weight: bout.weight,
+        wrestler: bout.wrestler ?? null,
+        wrestlerId: bout.wrestlerId ?? null,
+    });
+
+    await assertBoutNotRecorded(conn, wrestlerId, sheet, exceptMatchId);
+
+    const schoolId = await resolveSchool(conn, sheet);
+    return { wrestlerId, schoolId };
+}
+
+async function insertBout(
+    conn: PoolConnection,
+    sheet: TournamentSheet,
+    derived: TournamentResult,
+    wrestlerId: number,
+    schoolId: number | null,
+): Promise<number> {
+    // team_match_id goes in where it always has, after the result.
+    const columns = matchColumns(sheet, derived, schoolId, wrestlerId);
+    columns.splice(3, 0, ['team_match_id', INDIVIDUAL_TEAM_MATCH_ID]);
+    const [matchResult] = await conn.query<ResultSetHeader>(
+        `INSERT INTO wrestling_match (${columns.map(([c]) => c).join(', ')})
+         VALUES (${columns.map(() => '?').join(', ')})`,
+        columns.map(([, v]) => v),
+    );
+    const matchId = matchResult.insertId;
+    await insertPostseason(conn, matchId, postseasonColumns(sheet, derived));
+    return matchId;
+}
+
 /**
  * Write a derived tournament bout into the match tables.
  *
@@ -124,62 +205,62 @@ export async function commitTournamentBout(
         return { matchId: null, recorded: false, result: null, method: derived.method };
     }
 
-    const bout = sheet.bout;
-    const wrestlerId = await resolveWrestler(conn, {
-        weight: bout.weight,
-        wrestler: bout.wrestler ?? null,
-        wrestlerId: bout.wrestlerId ?? null,
-    });
-
-    await assertBoutNotRecorded(conn, wrestlerId, sheet);
-
-    const schoolId = await resolveSchool(conn, sheet);
-
-    const [matchResult] = await conn.query<ResultSetHeader>(
-        `INSERT INTO wrestling_match
-            (opponent_name, match_date, match_result, team_match_id, school_id, wrestler_id, weight_class)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-            bout.opponent || '',
-            sheet.matchDate,
-            derived.result,
-            INDIVIDUAL_TEAM_MATCH_ID,
-            schoolId,
-            wrestlerId,
-            bout.weight,
-        ],
-    );
-    const matchId = matchResult.insertId;
-
-    const breakdown = breakdownColumns(derived);
-    const columns = [
-        'match_id',
-        'tournament',
-        'match_time',
-        'points_for',
-        'points_against',
-        'method_of_result',
-        'period',
-        ...breakdown.map(([column]) => column),
-    ];
-    // The columns will not take a NULL, so a bout with no score -- a forfeit,
-    // or a pin entered from the bracket without one -- is stored as 0-0.
-    const values = [
-        matchId,
-        sheet.tournament,
-        derived.matchTime,
-        derived.pointsFor ?? 0,
-        derived.pointsAgainst ?? 0,
-        derived.method,
-        derived.period,
-        ...breakdown.map(([, value]) => value),
-    ];
-
-    await conn.query(
-        `INSERT INTO wrestling_postseason (${columns.join(', ')})
-         VALUES (${columns.map(() => '?').join(', ')})`,
-        values,
-    );
+    const { wrestlerId, schoolId } = await resolveForRecord(conn, sheet, null);
+    const matchId = await insertBout(conn, sheet, derived, wrestlerId, schoolId);
 
     return { matchId, recorded: true, result: derived.result, method: derived.method };
+}
+
+/**
+ * Rewrite a tournament bout that is already recorded, from its corrected sheet.
+ *
+ * The bout keeps its match id, which the video and scoresheet links hang off.
+ * A bout that is now our forfeit comes off the record; one that was our
+ * forfeit and now is not goes on. Must be called inside a transaction.
+ */
+export async function updateTournamentBout(
+    conn: PoolConnection,
+    matchId: number | null,
+    sheet: TournamentSheet,
+    derived: TournamentResult,
+): Promise<TournamentCommitResult & { removedMatchId: number | null }> {
+    if (derived.errors.length) {
+        throw new IngestError(`this bout cannot be recorded: ${derived.errors.join('; ')}`);
+    }
+
+    let existing: number | null = null;
+    if (matchId) {
+        const [rows] = await conn.query<RowDataPacket[]>(
+            'SELECT match_id FROM wrestling_match WHERE match_id = ? AND team_match_id = ? FOR UPDATE',
+            [matchId, INDIVIDUAL_TEAM_MATCH_ID],
+        );
+        if (rows.length) existing = Number(rows[0].match_id);
+    }
+
+    if (!derived.record) {
+        if (existing) await deleteMatch(conn, existing, 'wrestling_postseason');
+        return { matchId: null, recorded: false, result: null, method: derived.method, removedMatchId: existing };
+    }
+
+    const { wrestlerId, schoolId } = await resolveForRecord(conn, sheet, existing);
+
+    if (!existing) {
+        const inserted = await insertBout(conn, sheet, derived, wrestlerId, schoolId);
+        return { matchId: inserted, recorded: true, result: derived.result, method: derived.method, removedMatchId: null };
+    }
+
+    const match = matchColumns(sheet, derived, schoolId, wrestlerId);
+    await conn.query(`UPDATE wrestling_match SET ${match.map(([c]) => `${c} = ?`).join(', ')} WHERE match_id = ?`, [
+        ...match.map(([, v]) => v),
+        existing,
+    ]);
+
+    const post = postseasonColumns(sheet, derived);
+    const [updated] = await conn.query<ResultSetHeader>(
+        `UPDATE wrestling_postseason SET ${post.map(([c]) => `${c} = ?`).join(', ')} WHERE match_id = ?`,
+        [...post.map(([, v]) => v), existing],
+    );
+    if (!updated.affectedRows) await insertPostseason(conn, existing, post);
+
+    return { matchId: existing, recorded: true, result: derived.result, method: derived.method, removedMatchId: null };
 }

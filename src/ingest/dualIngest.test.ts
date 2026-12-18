@@ -18,7 +18,7 @@ import {
     SIDE_THEIRS,
 } from '../scoring/liveBout';
 import { dualKindProblems, dualOpponentName, untag } from '../scoring/dualKind';
-import { commitDual, IngestError } from './ingest';
+import { commitDual, IngestError, updateDual } from './ingest';
 
 function fakeConnection(answers: { match: RegExp; rows: unknown }[]) {
     const statements: { sql: string; params: unknown[] }[] = [];
@@ -27,6 +27,7 @@ function fakeConnection(answers: { match: RegExp; rows: unknown }[]) {
         async query(sql: string, params: unknown[] = []) {
             statements.push({ sql, params });
             if (/^\s*INSERT/i.test(sql)) return [{ insertId: 900 + statements.length }];
+            if (/^\s*(UPDATE|DELETE)/i.test(sql)) return [{ affectedRows: 1 }];
             const answer = answers.find((a) => a.match.test(sql));
             return [answer ? answer.rows : []];
         },
@@ -234,6 +235,59 @@ async function main(): Promise<void> {
         // Each bout keeps its own six team points.
         const bouts = conn.statements.filter((st) => /INSERT INTO wrestling_regularseason/.test(st.sql));
         assert.deepStrictEqual(bouts.map((st) => st.params[28]), [6, 6]);
+    });
+
+    describe('correcting a recorded dual');
+
+    const LOCKED = { match: /FOR UPDATE/, rows: [{ team_match_id: 168 }] };
+    const ON_RECORD = {
+        match: /SELECT match_id, weight_class FROM wrestling_match/,
+        rows: [
+            { match_id: 501, weight_class: 100 },
+            { match_id: 502, weight_class: 105 },
+        ],
+    };
+    // The Dundalk girls dual: 6-6 on bouts, lost on the tiebreaker.
+    const dundalk = (): LiveSheet => ({ ...tied('theirs'), matchDate: '2026-12-12' });
+
+    await asyncTest('the team match and its bouts keep their ids', async () => {
+        const s = dundalk();
+        const conn = fakeConnection([LOCKED, ON_RECORD, ROSTER]);
+        const result = await updateDual(conn as any, 168, s, deriveLiveSheet(s));
+
+        const team = conn.statements.find((st) => /UPDATE wrestling_teammatch/.test(st.sql))!;
+        assert.deepStrictEqual(team.params, ['Dundalk (Girls)', '2026-12-12', 6, 7, 'Loss', 168]);
+        const match = conn.statements.find((st) => /UPDATE wrestling_match/.test(st.sql))!;
+        assert.strictEqual(match.params[match.params.length - 1], 501);
+        assert.ok(!conn.statements.some((st) => /INSERT INTO wrestling_(match|teammatch)\b/.test(st.sql)));
+        // 105 was our forfeit: nothing of ours to keep, so its old row goes.
+        assert.deepStrictEqual([result.matchIds, result.removedMatchIds], [[501], [502]]);
+    });
+
+    await asyncTest('the duplicate check leaves the dual itself out', async () => {
+        const s = dundalk();
+        const conn = fakeConnection([LOCKED, ON_RECORD, ROSTER]);
+        await updateDual(conn as any, 168, s, deriveLiveSheet(s));
+        const check = conn.statements.find((st) => /LOWER\(opponent_school\)/.test(st.sql))!;
+        assert.deepStrictEqual(check.params, ['Dundalk (Girls)', '2026-12-12', 168]);
+    });
+
+    await asyncTest('a weight newly worth recording is added under the same team match', async () => {
+        const s = dundalk();
+        s.bouts = [...s.bouts, { weight: 110, wrestlerId: 7, wrestler: 'J. Smith', forfeit: SIDE_THEIRS, status: BOUT_FINAL }];
+        const conn = fakeConnection([LOCKED, ON_RECORD, ROSTER]);
+        await updateDual(conn as any, 168, s, deriveLiveSheet(s));
+        const added = conn.statements.find((st) => /INSERT INTO wrestling_match/.test(st.sql))!;
+        assert.strictEqual(added.params[3], 168);
+        assert.strictEqual(added.params[6], 110);
+    });
+
+    await asyncTest('a dual that is no longer on record is refused', async () => {
+        const s = dundalk();
+        await assert.rejects(
+            () => updateDual(fakeConnection([ROSTER]) as any, 168, s, deriveLiveSheet(s)),
+            (err: unknown) => err instanceof IngestError && err.status === 404,
+        );
     });
 
     finish();
