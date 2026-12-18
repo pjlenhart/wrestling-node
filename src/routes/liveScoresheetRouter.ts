@@ -18,7 +18,7 @@ import { Request, Response } from 'express';
 import { PoolConnection } from 'mysql2/promise';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { pool, withTransaction } from '../database/pool';
-import { LiveSheet, TIEBREAK_WINNERS, deriveLiveSheet } from '../scoring/liveBout';
+import { LiveSheet, TIEBREAK_WINNERS, deductionProblems, deriveLiveSheet } from '../scoring/liveBout';
 import { commitDual, IngestError, ingestErrorFields } from '../ingest/ingest';
 import {
     INDIVIDUAL_TEAM_MATCH_ID,
@@ -60,6 +60,7 @@ function validate(body: any): string[] {
                 break;
             }
         }
+        for (const bout of body.bouts) problems.push(...deductionProblems(bout));
     }
     problems.push(...dualKindProblems(body));
     if (body.tiebreakWinner != null && !TIEBREAK_WINNERS.includes(body.tiebreakWinner)) {
@@ -70,18 +71,30 @@ function validate(body: any): string[] {
 }
 
 /**
- * A dual whose bouts tie needs to say who won the tiebreaker: the winner's
+ * A dual that ends level needs to say who won the tiebreaker: the winner's
  * extra team point is part of the final score, and without it the dual would
- * be recorded as a tie that never happened.
+ * be recorded as a tie that never happened. Level means after any team point
+ * deductions.
  */
 function tiebreakProblems(derived: ReturnType<typeof deriveLiveSheet>): string[] {
-    const tied = derived.decidedCount > 0 && derived.boutsOurScore === derived.boutsOpponentScore;
+    const tied = derived.decidedCount > 0 && derived.netOurScore === derived.netOpponentScore;
+    const deducted = derived.deductions.length ? ' after deductions' : '';
     return tied && !derived.tiebreakWinner
         ? [
-              `the bouts add up to a ${derived.boutsOurScore}-${derived.boutsOpponentScore} tie; ` +
+              `the score is tied ${derived.netOurScore}-${derived.netOpponentScore}${deducted}; ` +
                   'say who won the tiebreaker (tiebreakWinner: ours or theirs)',
           ]
         : [];
+}
+
+/** One deduction, for the report: 'Towson -1 at 150 (unsportsmanlike, coach)'. */
+function describeDeduction(
+    deduction: ReturnType<typeof deriveLiveSheet>['deductions'][number],
+    opponent: string,
+): string {
+    const team = deduction.side === 'ours' ? 'Towson' : opponent;
+    const reason = String(deduction.reason || '').trim();
+    return `${team} -${deduction.points} at ${deduction.weight}${reason ? ` (${reason})` : ''}`;
 }
 
 /** A human-readable account of what the engine made of the sheet. */
@@ -90,10 +103,19 @@ function buildReport(derived: ReturnType<typeof deriveLiveSheet>, sheet: LiveShe
         `Bouts scored: ${derived.decidedCount} (${derived.skipped} not counted)`,
         `Derived score: ${derived.ourScore}-${derived.opponentScore}`,
     ];
+    if (derived.deductions.length) {
+        lines.push(`Bouts add up to: ${derived.boutsOurScore}-${derived.boutsOpponentScore}`);
+        lines.push(
+            `Team point deductions: ${derived.deductions
+                .map((d) => describeDeduction(d, sheet.opponentSchool))
+                .join('; ')}`,
+        );
+    }
     if (derived.tiebreakWinner) {
         const winner = derived.tiebreakWinner === 'ours' ? 'us' : sheet.opponentSchool;
+        const deducted = derived.deductions.length ? ' after deductions' : '';
         lines.push(
-            `Tiebreaker: bouts tied ${derived.boutsOurScore}-${derived.boutsOpponentScore}; ` +
+            `Tiebreaker: tied ${derived.netOurScore}-${derived.netOpponentScore}${deducted}; ` +
                 `won by ${winner}, +1 team point`,
         );
     }
@@ -171,7 +193,8 @@ function rowToSheet(row: RowDataPacket): LiveSheet {
         officialOpponentScore: row.official_opponent_score,
     };
     // The tiebreaker has no column of its own: it shows as a stored score one
-    // point off the tie the bouts add up to.
+    // point off the tie the bouts add up to. Deductions ride in the bouts, so
+    // the score derived here already has them taken off.
     const bare = deriveLiveSheet(sheet);
     if (bare.ourScore === bare.opponentScore && row.our_score !== row.opponent_score) {
         sheet.tiebreakWinner = row.our_score > row.opponent_score ? 'ours' : 'theirs';

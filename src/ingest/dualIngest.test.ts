@@ -8,7 +8,15 @@
 
 import assert from 'assert';
 import { asyncTest, describe, finish, test } from '../scoring/harness';
-import { applyTiebreak, BOUT_FINAL, deriveLiveSheet, LiveSheet, SIDE_OURS, SIDE_THEIRS } from '../scoring/liveBout';
+import {
+    applyTiebreak,
+    BOUT_FINAL,
+    deductionProblems,
+    deriveLiveSheet,
+    LiveSheet,
+    SIDE_OURS,
+    SIDE_THEIRS,
+} from '../scoring/liveBout';
 import { dualKindProblems, dualOpponentName, untag } from '../scoring/dualKind';
 import { commitDual, IngestError } from './ingest';
 
@@ -143,6 +151,89 @@ async function main(): Promise<void> {
         await commitDual(conn as any, s, deriveLiveSheet(s));
         const insert = conn.statements.find((st) => /INSERT INTO wrestling_teammatch/.test(st.sql))!;
         assert.deepStrictEqual(insert.params.slice(2), [6, 7, 'Loss']);
+    });
+
+    describe('team point deductions');
+
+    // We win both bouts by forfeit, 12-0, before anything is taken off.
+    const deducted = (deductions: { side: string; points: number; reason?: string }[], tiebreakWinner?: string): LiveSheet => ({
+        ...sheet('Overlea', 106),
+        bouts: [
+            { weight: 106, wrestlerId: 7, wrestler: 'J. Smith', forfeit: SIDE_THEIRS, status: BOUT_FINAL },
+            {
+                weight: 113,
+                wrestlerId: 7,
+                wrestler: 'J. Smith',
+                forfeit: SIDE_THEIRS,
+                status: BOUT_FINAL,
+                deductions,
+            },
+        ],
+        tiebreakWinner,
+    });
+
+    test('a deduction comes off that team, not the bout', () => {
+        const d = deriveLiveSheet(deducted([{ side: SIDE_OURS, points: 1, reason: 'unsportsmanlike, coach' }]));
+        assert.deepStrictEqual([d.boutsOurScore, d.boutsOpponentScore], [12, 0]);
+        assert.deepStrictEqual([d.ourScore, d.opponentScore], [11, 0]);
+        assert.deepStrictEqual([d.ourDeducted, d.opponentDeducted], [1, 0]);
+        assert.strictEqual(d.byWeight[113].teamPointsFor, 6);
+        assert.deepStrictEqual(d.deductions.map((x) => [x.weight, x.side, x.points]), [[113, 'ours', 1]]);
+    });
+
+    test('deductions add up on each side, and a score can go below zero', () => {
+        const d = deriveLiveSheet(
+            deducted([
+                { side: SIDE_THEIRS, points: 1 },
+                { side: SIDE_THEIRS, points: 2 },
+                { side: SIDE_OURS, points: 1 },
+            ]),
+        );
+        assert.deepStrictEqual([d.ourScore, d.opponentScore], [11, -3]);
+    });
+
+    test('a deduction on a bout that is not decided still counts', () => {
+        const s = deducted([]);
+        s.bouts.push({ weight: 120, status: 'In Progress', deductions: [{ side: SIDE_OURS, points: 1 }] });
+        const d = deriveLiveSheet(s);
+        assert.deepStrictEqual([d.ourScore, d.opponentScore], [11, 0]);
+    });
+
+    test('a deduction that levels the score brings in the tiebreaker', () => {
+        // 12-0 on bouts, less 12 of ours: level at 0-0.
+        const open = deriveLiveSheet(deducted([{ side: SIDE_OURS, points: 10 }, { side: SIDE_OURS, points: 2 }]));
+        assert.deepStrictEqual([open.netOurScore, open.netOpponentScore, open.tiebreakWinner], [0, 0, null]);
+
+        const won = deriveLiveSheet(deducted([{ side: SIDE_OURS, points: 10 }, { side: SIDE_OURS, points: 2 }], 'ours'));
+        assert.deepStrictEqual([won.ourScore, won.opponentScore, won.tiebreakWinner], [1, 0, 'ours']);
+    });
+
+    test('a bout tie that a deduction breaks gets no tiebreaker point', () => {
+        const s: LiveSheet = { ...tied('theirs') };
+        s.bouts = [{ ...s.bouts[0], deductions: [{ side: SIDE_OURS, points: 1 }] }, s.bouts[1]];
+        const d = deriveLiveSheet(s);
+        assert.deepStrictEqual([d.ourScore, d.opponentScore, d.tiebreakWinner], [5, 6, null]);
+    });
+
+    test('bad deductions are refused', () => {
+        assert.deepStrictEqual(deductionProblems({ weight: 106 }), []);
+        assert.deepStrictEqual(deductionProblems({ weight: 106, deductions: [{ side: 'ours', points: 1 }] }), []);
+        assert.strictEqual(deductionProblems({ weight: 106, deductions: [{ side: 'both', points: 1 }] }).length, 1);
+        assert.strictEqual(deductionProblems({ weight: 106, deductions: [{ side: 'ours', points: 0 }] }).length, 1);
+        assert.strictEqual(deductionProblems({ weight: 106, deductions: [{ side: 'ours', points: 1.5 }] }).length, 1);
+        assert.strictEqual(deductionProblems({ weight: 106, deductions: [{ side: 'ours', points: 11 }] }).length, 1);
+        assert.strictEqual(deductionProblems({ weight: 106, deductions: 'one' as any }).length, 1);
+    });
+
+    await asyncTest('the team match is recorded with the deduction taken off', async () => {
+        const s = deducted([{ side: SIDE_OURS, points: 1 }]);
+        const conn = fakeConnection([ROSTER]);
+        await commitDual(conn as any, s, deriveLiveSheet(s));
+        const insert = conn.statements.find((st) => /INSERT INTO wrestling_teammatch/.test(st.sql))!;
+        assert.deepStrictEqual(insert.params.slice(2), [11, 0, 'Win']);
+        // Each bout keeps its own six team points.
+        const bouts = conn.statements.filter((st) => /INSERT INTO wrestling_regularseason/.test(st.sql));
+        assert.deepStrictEqual(bouts.map((st) => st.params[28]), [6, 6]);
     });
 
     finish();
