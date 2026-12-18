@@ -11,7 +11,7 @@
 import assert from 'assert';
 import { asyncTest, describe, finish } from '../scoring/harness';
 import { deriveTournamentBout, TournamentSheet } from '../scoring/tournamentBout';
-import { ALREADY_RECORDED, commitTournamentBout } from './tournamentIngest';
+import { ALREADY_RECORDED, commitTournamentBout, updateTournamentBout } from './tournamentIngest';
 import { IngestError } from './ingest';
 
 interface Statement {
@@ -28,6 +28,7 @@ function fakeConnection(answers: { match: RegExp; rows: unknown }[]) {
             statements.push({ sql, params });
             const answer = answers.find((a) => a.match.test(sql));
             if (/^\s*INSERT/i.test(sql)) return [{ insertId: 900 + statements.length }];
+            if (/^\s*(UPDATE|DELETE)/i.test(sql)) return [{ affectedRows: 1 }];
             return [answer ? answer.rows : []];
         },
     };
@@ -192,6 +193,54 @@ async function main(): Promise<void> {
             (err: unknown) => err instanceof IngestError && err.status === 422,
         );
         assert.strictEqual(conn.statements.length, 0);
+    });
+
+    describe('correcting a recorded tournament bout');
+
+    const LOCKED = { match: /FOR UPDATE/, rows: [{ match_id: 4410 }] };
+    const NO_DUPLICATE = { match: /SELECT match_id FROM wrestling_match\s+WHERE team_match_id/, rows: [] };
+    const won = (bout: Partial<TournamentSheet['bout']> = {}) =>
+        sheet({ events: [{ side: 'ours', period: '1', token: 'T3' }], ...bout });
+
+    await asyncTest('the bout keeps its match id, and the date is rewritten on both rows', async () => {
+        const s = { ...won(), matchDate: '2026-01-11' };
+        const conn = fakeConnection([LOCKED, NO_DUPLICATE, ROSTER, SCHOOL]);
+        const result = await updateTournamentBout(conn as any, 4410, s, deriveTournamentBout(s));
+
+        assert.strictEqual(result.matchId, 4410);
+        assert.ok(!conn.statements.some((st) => /INSERT/.test(st.sql)), 'nothing is inserted');
+        const match = conn.statements.find((st) => /UPDATE wrestling_match/.test(st.sql))!;
+        assert.strictEqual(placeholders(match.sql), match.params.length);
+        assert.deepStrictEqual(match.params, ['F. Kakos', '2026-01-11', 'Win', 31, 7, 145, 4410]);
+        const post = conn.statements.find((st) => /UPDATE wrestling_postseason/.test(st.sql))!;
+        assert.strictEqual(placeholders(post.sql), post.params.length);
+        assert.strictEqual(post.params[post.params.length - 1], 4410);
+    });
+
+    await asyncTest('the duplicate check leaves the bout itself out', async () => {
+        const s = won();
+        const conn = fakeConnection([LOCKED, NO_DUPLICATE, ROSTER, SCHOOL]);
+        await updateTournamentBout(conn as any, 4410, s, deriveTournamentBout(s));
+        const check = conn.statements.find((st) => /match_id <> \?/.test(st.sql))!;
+        assert.strictEqual(check.params[check.params.length - 1], 4410);
+    });
+
+    await asyncTest('a bout corrected to our forfeit comes off the record', async () => {
+        const s = sheet({ forfeit: 'ours' });
+        const conn = fakeConnection([LOCKED]);
+        const result = await updateTournamentBout(conn as any, 4410, s, deriveTournamentBout(s));
+        assert.deepStrictEqual([result.matchId, result.recorded, result.removedMatchId], [null, false, 4410]);
+        const deletes = conn.statements.filter((st) => /^DELETE/.test(st.sql.trim()));
+        assert.deepStrictEqual(deletes.map((st) => st.sql.match(/FROM (\w+)/)![1]), ['wrestling_postseason', 'wrestling_match']);
+    });
+
+    await asyncTest('a bout that was our forfeit and now is not goes on the record', async () => {
+        const s = won();
+        const conn = fakeConnection([NO_DUPLICATE, ROSTER, SCHOOL]);
+        const result = await updateTournamentBout(conn as any, null, s, deriveTournamentBout(s));
+        assert.strictEqual(result.recorded, true);
+        assert.ok(conn.statements.some((st) => /INSERT INTO wrestling_match/.test(st.sql)));
+        assert.ok(conn.statements.some((st) => /INSERT INTO wrestling_postseason/.test(st.sql)));
     });
 
     finish();
